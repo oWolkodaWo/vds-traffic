@@ -19,20 +19,35 @@ echo "=========================================="
 echo "     Установка / Обновление VDS Traffic   "
 echo "=========================================="
 
-echo "[1/4] Проверка и установка пакетов..."
-export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::ForceIPv4=true update -qq
-apt-get -o Acquire::ForceIPv4=true install -y -qq vnstat python3 curl >/dev/null
+echo "[1/4] Проверка необходимых пакетов..."
+if ! command -v vnstat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    echo "Установка недостающих пакетов (vnstat, python3, curl)..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true update -qq
+    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true install -y -qq vnstat python3 curl >/dev/null
+else
+    echo "✅ Все нужные пакеты уже установлены, пропускаю apt-get."
+fi
 systemctl enable --now vnstat >/dev/null 2>&1 || true
 
 mkdir -p /opt/traffic-dash
 CFG_FILE="/opt/traffic-dash/config.json"
 
+VALID_CFG=0
 if [ -f "$CFG_FILE" ]; then
+    if python3 -c 'import json; d=json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")); assert "port" in d and "user" in d and "pass" in d' 2>/dev/null; then
+        VALID_CFG=1
+    else
+        echo "⚠️ Обнаружен поврежденный файл настроек (вероятно, из-за кириллицы). Пересоздаем..."
+        rm -f "$CFG_FILE"
+    fi
+fi
+
+if [ "$VALID_CFG" -eq 1 ]; then
     echo "🔄 Обнаружена существующая установка! Обновляю код, настройки сохранятся..."
-    PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json")).get("port", 8088))')
+    PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")).get("port", 8088))')
 else
-    echo "🆕 Новая установка. Ответьте на несколько вопросов:"
+    echo "🆕 Настройка параметров (вводите логин и пароль только на английской раскладке):"
     DEFAULT_HOST=$(hostname)
     read -p "Имя сервера (для заголовка и ТГ) [$DEFAULT_HOST]: " SRV_NAME </dev/tty
     SRV_NAME=${SRV_NAME:-$DEFAULT_HOST}
@@ -68,9 +83,7 @@ else
     TG_PCT=${TG_PCT:-85}
 
     echo "[2/4] Сохранение конфигурации..."
-    SRV_NAME="$SRV_NAME" PORT="$PORT" WEB_USER="$WEB_USER" WEB_PASS="$WEB_PASS" \
-    LIMIT_GB="$LIMIT_GB" RESET_DAY="$RESET_DAY" TG_TOKEN="$TG_TOKEN" TG_CHAT="$TG_CHAT" TG_PCT="$TG_PCT" \
-    python3 -c '
+    SRV_NAME="$SRV_NAME" PORT="$PORT" WEB_USER="$WEB_USER" WEB_PASS="$WEB_PASS"     LIMIT_GB="$LIMIT_GB" RESET_DAY="$RESET_DAY" TG_TOKEN="$TG_TOKEN" TG_CHAT="$TG_CHAT" TG_PCT="$TG_PCT"     python3 -c '
 import json, os
 cfg = {
     "serverName": os.environ["SRV_NAME"],
