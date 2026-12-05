@@ -19,30 +19,30 @@ echo "=========================================="
 echo "     Установка / Обновление VDS Traffic   "
 echo "=========================================="
 
-echo "[1/4] Проверка и установка пакетов..."
+echo "[1/4] Проверка необходимых пакетов..."
 if ! command -v vnstat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=60 update -qq
-    apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=60 install -y -qq vnstat python3 curl >/dev/null
+    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true update -qq
+    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true install -y -qq vnstat python3 curl >/dev/null
 fi
 systemctl enable --now vnstat >/dev/null 2>&1 || true
 
 mkdir -p /opt/traffic-dash
 CFG_FILE="/opt/traffic-dash/config.json"
-NEED_SETUP=1
 
+NEED_SETUP=1
 if [ -f "$CFG_FILE" ]; then
-    if python3 -c 'import json; d=json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")); assert "port" in d and "user" in d and "pass" in d' >/dev/null 2>&1; then
+    if python3 -c 'import json; d=json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")); assert "port" in d and "user" in d and "pass" in d' 2>/dev/null; then
         NEED_SETUP=0
-        echo "🔄 Обнаружена существующая установка! Обновляю код, настройки сохранятся..."
+        echo "🔄 Обнаружена существующая установка! Обновляю код, ваши настройки сохранятся..."
         PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")).get("port", 8088))')
     else
-        echo "⚠️ Обнаружен поврежденный файл настроек. Запускаю первичную настройку заново..."
+        echo "⚠️ Обнаружен поврежденный файл настроек. Запускаю повторную настройку..."
     fi
 fi
 
 if [ "$NEED_SETUP" -eq 1 ]; then
-    echo "🆕 Новая установка. Ответьте на несколько вопросов:"
+    echo "🆕 Настройка параметров сервера:"
     DEFAULT_HOST=$(hostname)
     read -p "Имя сервера (для заголовка и ТГ) [$DEFAULT_HOST]: " SRV_NAME </dev/tty
     SRV_NAME=${SRV_NAME:-$DEFAULT_HOST}
@@ -78,7 +78,9 @@ if [ "$NEED_SETUP" -eq 1 ]; then
     TG_PCT=${TG_PCT:-85}
 
     echo "[2/4] Сохранение конфигурации..."
-    SRV_NAME="$SRV_NAME" PORT="$PORT" WEB_USER="$WEB_USER" WEB_PASS="$WEB_PASS"     LIMIT_GB="$LIMIT_GB" RESET_DAY="$RESET_DAY" TG_TOKEN="$TG_TOKEN" TG_CHAT="$TG_CHAT" TG_PCT="$TG_PCT"     python3 -c '
+    SRV_NAME="$SRV_NAME" PORT="$PORT" WEB_USER="$WEB_USER" WEB_PASS="$WEB_PASS" \
+    LIMIT_GB="$LIMIT_GB" RESET_DAY="$RESET_DAY" TG_TOKEN="$TG_TOKEN" TG_CHAT="$TG_CHAT" TG_PCT="$TG_PCT" \
+    python3 -c '
 import json, os
 cfg = {
     "serverName": os.environ["SRV_NAME"],
@@ -88,6 +90,7 @@ cfg = {
     "limit": float(os.environ["LIMIT_GB"]),
     "resetDay": int(os.environ["RESET_DAY"]),
     "mode": "total",
+    "iface": "auto",
     "tgToken": os.environ["TG_TOKEN"].strip(),
     "tgChat": os.environ["TG_CHAT"].strip(),
     "tgPct": int(os.environ["TG_PCT"])
@@ -113,6 +116,8 @@ def load_cfg():
         cfg = json.load(f)
     if "serverName" not in cfg or not cfg["serverName"]:
         cfg["serverName"] = socket.gethostname()
+    if "iface" not in cfg or not cfg["iface"]:
+        cfg["iface"] = "auto"
     return cfg
 
 def save_cfg(new_data):
@@ -128,13 +133,29 @@ def flush_vnstat():
     except Exception:
         pass
 
-def get_vnstat():
+def select_iface(interfaces, preferred="auto"):
+    if not interfaces:
+        return {"name": "none", "traffic": {"day": []}}
+    if preferred and preferred != "auto":
+        for i in interfaces:
+            if i.get("name") == preferred:
+                return i
+    ignored_prefixes = ("lo", "docker", "br-", "veth", "tun", "tap", "wg", "virbr")
+    real_ifaces = [i for i in interfaces if not i.get("name", "").startswith(ignored_prefixes)]
+    candidates = real_ifaces if real_ifaces else interfaces
+    def total_bytes(iface):
+        t = iface.get("traffic", {}).get("total", {})
+        return t.get("rx", 0) + t.get("tx", 0)
+    return max(candidates, key=total_bytes)
+
+def get_vnstat_all():
     out = subprocess.check_output(["vnstat", "--json"]).decode()
-    return json.loads(out)["interfaces"][0]
+    return json.loads(out).get("interfaces", [])
 
 def calc_usage(cfg):
-    iface = get_vnstat()
-    days = iface["traffic"].get("day", [])
+    all_ifaces = get_vnstat_all()
+    iface = select_iface(all_ifaces, cfg.get("iface", "auto"))
+    days = iface.get("traffic", {}).get("day", [])
     now = datetime.now()
     r_day = min(int(cfg.get("resetDay", 1)), 28)
     start = datetime(now.year, now.month, r_day)
@@ -148,7 +169,8 @@ def calc_usage(cfg):
         dt = datetime(d["date"]["year"], d["date"]["month"], d["date"]["day"])
         if dt >= start:
             used += (d["rx"] + d["tx"]) if mode == "total" else (d["tx"] if mode == "tx" else d["rx"])
-    return iface["name"], start.strftime("%d.%m.%Y"), start.strftime("%Y-%m-%d"), used, days
+    iface_names = [i.get("name") for i in all_ifaces if i.get("name")]
+    return iface.get("name", "eth0"), iface_names, start.strftime("%d.%m.%Y"), start.strftime("%Y-%m-%d"), used, days
 
 def send_tg(token, chat_id, text):
     token = token.strip().removeprefix("bot")
@@ -168,7 +190,7 @@ def bg_checker():
         try:
             cfg = load_cfg()
             if cfg.get("tgToken") and cfg.get("tgChat"):
-                _, _, period_key, used, _ = calc_usage(cfg)
+                _, _, _, period_key, used, _ = calc_usage(cfg)
                 used_gb = used / (1024 ** 3)
                 limit = float(cfg.get("limit", 1000))
                 pct = (used_gb / limit) * 100
@@ -202,7 +224,7 @@ HTML = """<!DOCTYPE html>
     h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.02em; }
     .btn { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; transition: 0.15s; display: inline-flex; align-items: center; gap: 6px; }
     .btn:hover { background: var(--card-hover); border-color: #3f3f46; }
-    .btn:disabled { opacity: 0.6; cursor: wait; }
+    .btn:disabled { opacity: 0.5; cursor: wait; }
     .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     .btn-primary:hover { background: #2563eb; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
@@ -223,7 +245,7 @@ HTML = """<!DOCTYPE html>
     .chart-labels { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
     .settings-panel { display: none; border-color: #3f3f46; }
     .settings-panel.open { display: block; }
-    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 16px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 16px; }
     label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 6px; font-weight: 500; }
     input, select { padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; background: #09090b; color: var(--text); outline: none; width: 100%; }
     input:focus, select:focus { border-color: var(--accent); }
@@ -243,7 +265,7 @@ HTML = """<!DOCTYPE html>
       <span class="badge"><span class="dot"></span><span id="ifaceBadge">eth0</span></span>
     </div>
     <div style="display:flex; gap:8px;">
-      <button class="btn" id="refreshBtn" onclick="forceRefresh()">↻ Обновить</button>
+      <button id="refreshBtn" class="btn" onclick="forceRefresh()">↻ Обновить</button>
       <button class="btn" onclick="toggleSettings()">⚙️ Настройки</button>
     </div>
   </div>
@@ -252,6 +274,9 @@ HTML = """<!DOCTYPE html>
     <div style="font-size:15px; font-weight:600; margin-bottom:16px;">Параметры сервера, лимита и Telegram</div>
     <div class="form-grid">
       <label>Имя сервера (для заголовка и ТГ)<input type="text" id="serverName" placeholder="Мой VDS"></label>
+      <label>Сетевой интерфейс
+        <select id="ifaceSelect"><option value="auto">Автовыбор (внешний)</option></select>
+      </label>
       <label>Лимит трафика (ГБ)<input type="number" id="limit"></label>
       <label>День сброса (1–28)<input type="number" id="resetDay" min="1" max="28"></label>
       <label>Учитывать трафик
@@ -312,12 +337,20 @@ HTML = """<!DOCTYPE html>
   const note = (t, err=false) => { const m = document.getElementById('msg'); m.style.color = err ? '#ef4444' : '#10b981'; m.innerText = t; };
   function toggleSettings() { document.getElementById('settingsCard').classList.toggle('open'); }
 
-  function render(r) {
+  function renderData(r) {
     const sName = r.cfg.serverName || 'VDS';
     document.getElementById('pageTitle').innerText = 'Трафик • ' + sName;
     document.title = 'Трафик • ' + sName;
     document.getElementById('ifaceBadge').innerText = r.iface;
     document.getElementById('serverName').value = sName;
+
+    const sel = document.getElementById('ifaceSelect');
+    sel.innerHTML = '<option value="auto">Автовыбор (внешний)</option>';
+    (r.allIfaces || []).forEach(name => {
+      sel.innerHTML += `<option value="${name}">${name}</option>`;
+    });
+    sel.value = r.cfg.iface || 'auto';
+
     document.getElementById('limit').value = r.cfg.limit;
     document.getElementById('resetDay').value = r.cfg.resetDay;
     document.getElementById('mode').value = r.cfg.mode;
@@ -367,25 +400,24 @@ HTML = """<!DOCTYPE html>
 
   async function load() {
     const r = await (await fetch('/api/data')).json();
-    render(r);
+    renderData(r);
   }
 
   async function forceRefresh() {
     const btn = document.getElementById('refreshBtn');
-    btn.disabled = true;
-    btn.innerText = '↻ Сброс кэша...';
+    btn.disabled = true; btn.innerText = '↻ Сброс кэша...';
     try {
       const r = await (await fetch('/api/refresh', { method: 'POST' })).json();
-      render(r);
+      renderData(r);
     } finally {
-      btn.disabled = false;
-      btn.innerText = '↻ Обновить';
+      btn.disabled = false; btn.innerText = '↻ Обновить';
     }
   }
 
   function payload() {
     return {
       serverName: document.getElementById('serverName').value.trim(),
+      iface: document.getElementById('ifaceSelect').value,
       limit: parseFloat(document.getElementById('limit').value) || 1000,
       resetDay: parseInt(document.getElementById('resetDay').value) || 1,
       mode: document.getElementById('mode').value,
@@ -425,15 +457,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(body)
-    def build_state(self):
+    def build_data_response(self):
         cfg = load_cfg()
-        iface, start, _, used, days = calc_usage(cfg)
+        iface, all_ifaces, start, _, used, days = calc_usage(cfg)
         safe_cfg = {k: v for k, v in cfg.items() if k not in ("user", "pass")}
-        return {"cfg": safe_cfg, "iface": iface, "start": start, "used": used, "days": days}
+        return {"cfg": safe_cfg, "iface": iface, "allIfaces": all_ifaces, "start": start, "used": used, "days": days}
     def do_GET(self):
         if not self.check_auth(): return
         if self.path == "/api/data":
-            self.send_json(self.build_state())
+            self.send_json(self.build_data_response())
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -443,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.check_auth(): return
         if self.path == "/api/refresh":
             flush_vnstat()
-            return self.send_json(self.build_state())
+            return self.send_json(self.build_data_response())
         length = int(self.headers.get("Content-Length", 0))
         data = json.loads(self.rfile.read(length).decode())
         save_cfg(data)
@@ -464,8 +496,10 @@ if __name__ == "__main__":
 PY
 chmod +x /opt/traffic-dash/server.py
 
-echo "[4/4] Настройка прав и запуск службы..."
-echo "nobody ALL=(root) NOPASSWD: /usr/bin/systemctl kill -s USR1 vnstat" > /etc/sudoers.d/traffic-dash
+echo "[4/4] Настройка прав сброса кэша и запуск службы..."
+cat << SUDO > /etc/sudoers.d/traffic-dash
+nobody ALL=(root) NOPASSWD: /usr/bin/systemctl kill -s USR1 vnstat
+SUDO
 chmod 440 /etc/sudoers.d/traffic-dash
 
 cat << SVC > /etc/systemd/system/traffic-dash.service
