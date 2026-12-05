@@ -1,81 +1,99 @@
 #!/bin/bash
 set -e
 
-if [ "$EUID" -ne 0 ]; then
-  echo "❌ Запустите скрипт от имени root (через sudo)."
-  exit 1
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Ошибка: запустите скрипт от имени root (через sudo)."
+    exit 1
 fi
 
-if [ "$1" = "uninstall" ] || [ "$1" = "--uninstall" ]; then
-  echo "Удаление VDS Traffic Monitor..."
-  systemctl stop traffic-dash 2>/dev/null || true
-  systemctl disable traffic-dash 2>/dev/null || true
-  rm -rf /opt/traffic-dash /etc/systemd/system/traffic-dash.service
-  systemctl daemon-reload
-  echo "✅ VDS Traffic Monitor полностью удален (база vnstat сохранена)."
-  exit 0
+if [ "$1" = "uninstall" ]; then
+    echo "=== Удаление VDS Traffic Monitor ==="
+    systemctl disable --now traffic-dash 2>/dev/null || true
+    rm -rf /opt/traffic-dash /etc/systemd/system/traffic-dash.service
+    systemctl daemon-reload
+    echo "✅ Дашборд полностью удален (пакет vnstat оставлен в системе)."
+    exit 0
 fi
 
 echo "=========================================="
-echo "   Установка VDS Traffic Monitor"
+echo "     Установка / Обновление VDS Traffic   "
 echo "=========================================="
 
-if ! command -v vnstat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
-  echo "⏳ Установка необходимых пакетов (vnstat, python3)..."
-  apt-get update -qq && apt-get install -y -qq vnstat python3 curl >/dev/null
-  systemctl enable --now vnstat 2>/dev/null || true
-fi
-
-read -p "Порт для веб-интерфейса [8088]: " PORT < /dev/tty
-PORT=${PORT:-8088}
-
-read -p "Логин для входа (только латиница) [admin]: " WEB_USER < /dev/tty
-WEB_USER=${WEB_USER:-admin}
-
-read -s -p "Пароль для входа (только латиница и цифры): " WEB_PASS < /dev/tty
-echo ""
-if [ -z "$WEB_PASS" ]; then
-  echo "❌ Пароль не может быть пустым!"
-  exit 1
-fi
-
-read -p "Лимит трафика в ГБ [1000]: " LIMIT_GB < /dev/tty
-LIMIT_GB=${LIMIT_GB:-1000}
-
-read -p "День сброса трафика (1-28) [1]: " RESET_DAY < /dev/tty
-RESET_DAY=${RESET_DAY:-1}
-
-echo ""
-echo "--- Настройка Telegram (нажмите Enter, чтобы пропустить) ---"
-read -p "Bot Token (от @BotFather): " TG_TOKEN < /dev/tty
-read -p "Chat ID (от @userinfobot): " TG_CHAT < /dev/tty
-read -p "Порог уведомления в % [85]: " TG_PCT < /dev/tty
-TG_PCT=${TG_PCT:-85}
+echo "[1/4] Проверка и установка пакетов..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::ForceIPv4=true update -qq
+apt-get -o Acquire::ForceIPv4=true install -y -qq vnstat python3 curl >/dev/null
+systemctl enable --now vnstat >/dev/null 2>&1 || true
 
 mkdir -p /opt/traffic-dash
+CFG_FILE="/opt/traffic-dash/config.json"
 
-python3 -c '
-import json, sys
+if [ -f "$CFG_FILE" ]; then
+    echo "🔄 Обнаружена существующая установка! Обновляю код, настройки сохранятся..."
+    PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json")).get("port", 8088))')
+else
+    echo "🆕 Новая установка. Ответьте на несколько вопросов:"
+    DEFAULT_HOST=$(hostname)
+    read -p "Имя сервера (для заголовка и ТГ) [$DEFAULT_HOST]: " SRV_NAME </dev/tty
+    SRV_NAME=${SRV_NAME:-$DEFAULT_HOST}
+
+    read -p "Порт для веб-интерфейса [8088]: " PORT </dev/tty
+    PORT=${PORT:-8088}
+
+    while true; do
+        read -p "Логин для входа (только латиница) [admin]: " WEB_USER </dev/tty
+        WEB_USER=${WEB_USER:-admin}
+        if [[ "$WEB_USER" =~ ^[a-zA-Z0-9._-]+$ ]]; then break; fi
+        echo "❌ Ошибка: используйте только латинские буквы и цифры (переключите раскладку на EN!)."
+    done
+
+    while true; do
+        read -s -p "Пароль для входа (только латиница и цифры): " WEB_PASS </dev/tty
+        echo ""
+        if [[ "$WEB_PASS" =~ ^[a-zA-Z0-9._@!-]+$ ]]; then break; fi
+        echo "❌ Ошибка: пароль пустой или введена кириллица! Переключите раскладку на EN и попробуйте снова."
+    done
+
+    read -p "Лимит трафика в ГБ [1000]: " LIMIT_GB </dev/tty
+    LIMIT_GB=${LIMIT_GB:-1000}
+
+    read -p "День сброса трафика (1-28) [1]: " RESET_DAY </dev/tty
+    RESET_DAY=${RESET_DAY:-1}
+
+    echo ""
+    echo "--- Настройка Telegram (нажмите Enter, чтобы пропустить) ---"
+    read -p "Bot Token (от @BotFather): " TG_TOKEN </dev/tty
+    read -p "Chat ID (от @userinfobot): " TG_CHAT </dev/tty
+    read -p "Порог уведомления в % [85]: " TG_PCT </dev/tty
+    TG_PCT=${TG_PCT:-85}
+
+    echo "[2/4] Сохранение конфигурации..."
+    SRV_NAME="$SRV_NAME" PORT="$PORT" WEB_USER="$WEB_USER" WEB_PASS="$WEB_PASS" \
+    LIMIT_GB="$LIMIT_GB" RESET_DAY="$RESET_DAY" TG_TOKEN="$TG_TOKEN" TG_CHAT="$TG_CHAT" TG_PCT="$TG_PCT" \
+    python3 -c '
+import json, os
 cfg = {
-  "port": int(sys.argv[1]),
-  "user": sys.argv[2],
-  "pass": sys.argv[3],
-  "limit": float(sys.argv[4]),
-  "resetDay": int(sys.argv[5]),
-  "mode": "total",
-  "tgToken": sys.argv[6].strip(),
-  "tgChat": sys.argv[7].strip(),
-  "tgPct": int(sys.argv[8])
+    "serverName": os.environ["SRV_NAME"],
+    "port": int(os.environ["PORT"]),
+    "user": os.environ["WEB_USER"],
+    "pass": os.environ["WEB_PASS"],
+    "limit": float(os.environ["LIMIT_GB"]),
+    "resetDay": int(os.environ["RESET_DAY"]),
+    "mode": "total",
+    "tgToken": os.environ["TG_TOKEN"].strip(),
+    "tgChat": os.environ["TG_CHAT"].strip(),
+    "tgPct": int(os.environ["TG_PCT"])
 }
 with open("/opt/traffic-dash/config.json", "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
-' "$PORT" "$WEB_USER" "$WEB_PASS" "$LIMIT_GB" "$RESET_DAY" "$TG_TOKEN" "$TG_CHAT" "$TG_PCT"
+'
+    chmod 600 "$CFG_FILE"
+fi
 
-chmod 600 /opt/traffic-dash/config.json
-
+echo "[3/4] Запись веб-сервера и интерфейса..."
 cat << 'PY' > /opt/traffic-dash/server.py
 #!/usr/bin/env python3
-import base64, json, os, subprocess, threading, time, urllib.parse, urllib.request
+import base64, json, os, socket, subprocess, threading, time, urllib.parse, urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -84,7 +102,10 @@ STATE_PATH = "/opt/traffic-dash/alert_sent.txt"
 
 def load_cfg():
     with open(CFG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+        cfg = json.load(f)
+    if "serverName" not in cfg or not cfg["serverName"]:
+        cfg["serverName"] = socket.gethostname()
+    return cfg
 
 def save_cfg(new_data):
     cfg = load_cfg()
@@ -138,8 +159,8 @@ def bg_checker():
                 pct = (used_gb / limit) * 100
                 sent_key = open(STATE_PATH).read().strip() if os.path.exists(STATE_PATH) else ""
                 if pct >= float(cfg.get("tgPct", 85)) and sent_key != period_key:
-                    host = os.uname().nodename
-                    msg = f"⚠️ [{host}] Трафик VDS достиг {pct:.1f}% ({used_gb:.2f} ГБ из {limit:.0f} ГБ)."
+                    srv = cfg.get("serverName") or socket.gethostname()
+                    msg = f"⚠️ [{srv}] Внимание! Трафик VDS достиг {pct:.1f}% ({used_gb:.2f} ГБ из {limit:.0f} ГБ)."
                     ok, _ = send_tg(cfg["tgToken"], cfg["tgChat"], msg)
                     if ok:
                         with open(STATE_PATH, "w") as f:
@@ -160,7 +181,7 @@ HTML = """<!DOCTYPE html>
     body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px 16px; line-height: 1.5; }
     .container { max-width: 960px; margin: 0 auto; }
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 12px; }
-    .title-wrap { display: flex; align-items: center; gap: 12px; }
+    .title-wrap { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .badge { background: rgba(16, 185, 129, 0.12); color: var(--green); border: 1px solid rgba(16, 185, 129, 0.25); padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 500; display: flex; align-items: center; gap: 6px; }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
     h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.02em; }
@@ -212,8 +233,9 @@ HTML = """<!DOCTYPE html>
   </div>
 
   <div id="settingsCard" class="card settings-panel">
-    <div style="font-size:15px; font-weight:600; margin-bottom:16px;">Параметры лимита и Telegram</div>
+    <div style="font-size:15px; font-weight:600; margin-bottom:16px;">Параметры сервера, лимита и Telegram</div>
     <div class="form-grid">
+      <label>Имя сервера (для заголовка и ТГ)<input type="text" id="serverName" placeholder="Мой VDS"></label>
       <label>Лимит трафика (ГБ)<input type="number" id="limit"></label>
       <label>День сброса (1–28)<input type="number" id="resetDay" min="1" max="28"></label>
       <label>Учитывать трафик
@@ -276,9 +298,11 @@ HTML = """<!DOCTYPE html>
 
   async function load() {
     const r = await (await fetch('/api/data')).json();
-    document.getElementById('pageTitle').innerText = `Трафик • ${r.host}`;
-    document.title = `${r.host} — Трафик`;
+    const sName = r.cfg.serverName || 'VDS';
+    document.getElementById('pageTitle').innerText = 'Трафик • ' + sName;
+    document.title = 'Трафик • ' + sName;
     document.getElementById('ifaceBadge').innerText = r.iface;
+    document.getElementById('serverName').value = sName;
     document.getElementById('limit').value = r.cfg.limit;
     document.getElementById('resetDay').value = r.cfg.resetDay;
     document.getElementById('mode').value = r.cfg.mode;
@@ -328,6 +352,7 @@ HTML = """<!DOCTYPE html>
 
   function payload() {
     return {
+      serverName: document.getElementById('serverName').value.trim(),
       limit: parseFloat(document.getElementById('limit').value) || 1000,
       resetDay: parseInt(document.getElementById('resetDay').value) || 1,
       mode: document.getElementById('mode').value,
@@ -373,7 +398,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_cfg()
             iface, start, _, used, days = calc_usage(cfg)
             safe_cfg = {k: v for k, v in cfg.items() if k not in ("user", "pass")}
-            self.send_json({"host": os.uname().nodename, "cfg": safe_cfg, "iface": iface, "start": start, "used": used, "days": days})
+            self.send_json({"cfg": safe_cfg, "iface": iface, "start": start, "used": used, "days": days})
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -388,8 +413,8 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_cfg()
             if not cfg.get("tgToken") or not cfg.get("tgChat"):
                 return self.send_json({"ok": False, "msg": "Заполните Bot Token и Chat ID"})
-            host = os.uname().nodename
-            ok, msg = send_tg(cfg["tgToken"], cfg["tgChat"], f"✅ [{host}] Тест VDS: бот подключен! Лимит {cfg['limit']} ГБ, порог {cfg['tgPct']}%.")
+            srv = cfg.get("serverName") or socket.gethostname()
+            ok, msg = send_tg(cfg["tgToken"], cfg["tgChat"], f"✅ [{srv}] Тест VDS: бот подключен! Лимит {cfg['limit']} ГБ, порог {cfg['tgPct']}%.")
             self.send_json({"ok": ok, "msg": msg})
         else:
             self.send_json({"ok": True})
@@ -401,6 +426,7 @@ if __name__ == "__main__":
 PY
 chmod +x /opt/traffic-dash/server.py
 
+echo "[4/4] Запуск системной службы..."
 cat << SVC > /etc/systemd/system/traffic-dash.service
 [Unit]
 Description=Lightweight VDS Traffic Dashboard
@@ -419,13 +445,12 @@ SVC
 chown -R nobody:nogroup /opt/traffic-dash
 systemctl daemon-reload
 systemctl enable --now traffic-dash
-ufw allow "$PORT"/tcp 2>/dev/null || true
+systemctl restart traffic-dash
+command -v ufw >/dev/null 2>&1 && ufw allow "$PORT"/tcp >/dev/null 2>&1 || true
 
-IPV4=$(curl -4 -s --max-time 5 ifconfig.me || hostname -I | awk '{print $1}')
+IPV4=$(curl -4 -s ifconfig.me || hostname -I | awk '{print $1}')
 echo ""
 echo "=========================================="
-echo "✅ Установка завершена!"
-echo "🌐 Адрес: http://${IPV4}:${PORT}"
-echo "👤 Логин: ${WEB_USER}"
-echo "🗑  Для удаления: sudo bash install.sh uninstall"
+echo "✅ Готово! Дашборд успешно установлен/обновлен."
+echo "🌐 Адрес: http://$IPV4:$PORT"
 echo "=========================================="
