@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VDS Traffic Monitor</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📊</text></svg>">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="container">
+  <header class="header">
+    <div class="title-wrap">
+      <h1 id="pageTitle">Мониторинг трафика</h1>
+      <span class="badge" title="Активный сетевой интерфейс">
+        <span class="dot"></span>
+        <span id="ifaceBadge">eth0</span>
+      </span>
+      <span class="meta-pill" id="lastUpdated">Обновление...</span>
+    </div>
+    <div class="header-actions">
+      <label class="toggle-pill" title="Автоматически обновлять каждые 60 секунд">
+        <input type="checkbox" id="autoRefreshToggle" checked>
+        <span>Авто 60с</span>
+      </label>
+      <button class="btn" id="refreshBtn" type="button">↻ Обновить</button>
+      <button class="btn" id="settingsBtn" type="button">⚙️ Настройки</button>
+      <button class="btn btn-icon" id="offsetBtn" type="button" title="Корректировка трафика за текущий период">?</button>
+    </div>
+  </header>
+
+  <section id="settingsCard" class="card settings-panel" aria-hidden="true">
+    <div class="section-head">
+      <div>
+        <div class="section-title">Параметры сервера, лимита и Telegram</div>
+        <div class="section-sub" id="tgStatusLine">Telegram: не настроен</div>
+      </div>
+      <button class="close-x" id="closeSettingsBtn" type="button" aria-label="Закрыть настройки">✕</button>
+    </div>
+
+    <div class="form-grid">
+      <label>Имя сервера (для заголовка и ТГ)
+        <input type="text" id="serverName" placeholder="Мой VDS" maxlength="64">
+      </label>
+      <label>Сетевой интерфейс
+        <select id="ifaceSelect"></select>
+      </label>
+      <label>Лимит трафика
+        <input type="number" id="limit" min="0.1" step="any" placeholder="950">
+      </label>
+      <label>Единицы измерения
+        <select id="unit">
+          <option value="gb">GB (1000³ байт — как у хостеров)</option>
+          <option value="gib">GiB (1024³ байт — двоичные)</option>
+        </select>
+      </label>
+      <label>День сброса (1–31)
+        <input type="number" id="resetDay" min="1" max="31">
+      </label>
+      <label>Учитывать трафик
+        <select id="mode">
+          <option value="total">Входящий + Исходящий</option>
+          <option value="tx">Только исходящий (Upload)</option>
+          <option value="rx">Только входящий (Download)</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="form-grid">
+      <label>
+        <span class="label-row">
+          <span>Telegram Bot Token</span>
+          <span id="tgTokenHint" class="label-hint"></span>
+        </span>
+        <input type="password" id="tgToken" placeholder="Введите новый токен или оставьте пустым" autocomplete="new-password">
+      </label>
+      <label>Telegram Chat ID
+        <input type="text" id="tgChat" placeholder="123456789">
+      </label>
+      <label>Порог уведомления (%)
+        <input type="number" id="tgPct" min="1" max="100">
+      </label>
+    </div>
+
+    <div class="settings-checks">
+      <label class="checkbox-inline">
+        <input type="checkbox" id="tgNotify100" checked>
+        <span>Отправлять отдельное критическое уведомление при 100%</span>
+      </label>
+      <label class="checkbox-inline" id="clearTokenWrap" style="display:none;">
+        <input type="checkbox" id="clearTgToken">
+        <span>Очистить сохранённый Bot Token</span>
+      </label>
+    </div>
+
+    <div class="settings-actions">
+      <button class="btn btn-primary" id="saveBtn" type="button">Сохранить изменения</button>
+      <button class="btn" id="testTgBtn" type="button">Отправить тест в Telegram</button>
+    </div>
+  </section>
+
+  <section class="grid-3">
+    <div class="card">
+      <div class="stat-label">
+        <span>Израсходовано</span>
+        <span id="pctBadge" class="pct-pill">0%</span>
+      </div>
+      <div class="stat-val" id="usedVal">0.00 GB</div>
+      <div class="bar-wrap"><div id="bar" class="bar-fill" style="width:0%"></div></div>
+      <div class="stat-sub" id="limitSub">из 1000 GB • с 01.01.2026</div>
+    </div>
+
+    <div class="card">
+      <div class="stat-label">
+        <span>Остаток квоты</span>
+        <span id="resetCountdown">Сброс через — дн.</span>
+      </div>
+      <div class="stat-val" id="remVal">1000.00 GB</div>
+      <div class="stat-sub stat-sub-mt" id="forecastSub">Прогноз: —</div>
+    </div>
+
+    <div class="card">
+      <div class="stat-label">
+        <span>Средний расход</span>
+        <span id="elapsedLabel">За период</span>
+      </div>
+      <div class="stat-val" id="avgVal">0.00 GB / д</div>
+      <div class="stat-sub stat-sub-mt" id="rxTxSub">↓ 0.00 GB • ↑ 0.00 GB</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="chart-header">
+      <div class="chart-title-group">
+        <span class="section-title" id="chartTitle">Динамика расхода</span>
+        <div class="chart-legend" id="chartLegend">
+          <span class="legend-item"><span class="swatch swatch-rx"></span>Вход (↓)</span>
+          <span class="legend-item"><span class="swatch swatch-tx"></span>Исход (↑)</span>
+          <span class="legend-item" id="budgetLegend" style="display:none;"><span class="swatch swatch-budget"></span>Дневной бюджет</span>
+        </div>
+      </div>
+      <div class="tabs" role="tablist">
+        <button class="tab-btn" data-range="hours" type="button">24 часа</button>
+        <button class="tab-btn active" data-range="14d" type="button">14 дней</button>
+        <button class="tab-btn" data-range="30d" type="button">30 дней</button>
+        <button class="tab-btn" data-range="months" type="button">Месяцы</button>
+      </div>
+    </div>
+
+    <div class="chart-wrap">
+      <div class="budget-line" id="budgetLine" style="display:none;">
+        <span class="budget-label" id="budgetLabel"></span>
+      </div>
+      <div class="chart" id="chart"></div>
+      <div class="chart-tooltip" id="chartTooltip" role="tooltip"></div>
+    </div>
+    <div class="chart-labels" id="chartLabels"></div>
+  </section>
+
+  <section class="card table-card">
+    <div class="table-head">
+      <span class="section-title" id="tableTitle">Детализация по дням</span>
+      <button class="btn btn-sm" id="exportCsvBtn" type="button">⬇ Экспорт CSV</button>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Период</th>
+            <th>Входящий (↓)</th>
+            <th>Исходящий (↑)</th>
+            <th>Итого</th>
+          </tr>
+        </thead>
+        <tbody id="tbl"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div id="offsetModal" class="modal-backdrop">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="offsetTitle">
+    <div class="modal-head">
+      <span class="modal-title" id="offsetTitle">Корректировка трафика</span>
+      <button class="close-x" id="closeOffsetBtn" type="button" aria-label="Закрыть">✕</button>
+    </div>
+    <p class="modal-desc">
+      Если сервер уже работал до установки утилиты, укажите объём трафика (<span id="offsetUnitLabel">GB</span>), израсходованный с начала текущего периода. Он прибавится к текущему периоду и <b>автоматически обнулится</b> в день следующего сброса.
+    </p>
+    <label class="modal-field">Уже потрачено до установки (<span id="offsetInputUnit">GB</span>)
+      <input type="number" id="offsetGb" step="0.1" min="0" placeholder="0">
+    </label>
+    <div class="modal-actions">
+      <button class="btn" id="cancelOffsetBtn" type="button">Отмена</button>
+      <button class="btn btn-primary" id="saveOffsetBtn" type="button">Применить</button>
+    </div>
+  </div>
+</div>
+
+<div id="toastWrap" class="toast-wrap" aria-live="polite"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
