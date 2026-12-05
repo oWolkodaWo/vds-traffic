@@ -9,7 +9,7 @@ fi
 if [ "$1" = "uninstall" ]; then
     echo "=== Удаление VDS Traffic Monitor ==="
     systemctl disable --now traffic-dash 2>/dev/null || true
-    rm -rf /opt/traffic-dash /etc/systemd/system/traffic-dash.service
+    rm -rf /opt/traffic-dash /etc/systemd/system/traffic-dash.service /etc/sudoers.d/traffic-dash
     systemctl daemon-reload
     echo "✅ Дашборд полностью удален (пакет vnstat оставлен в системе)."
     exit 0
@@ -19,35 +19,30 @@ echo "=========================================="
 echo "     Установка / Обновление VDS Traffic   "
 echo "=========================================="
 
-echo "[1/4] Проверка необходимых пакетов..."
+echo "[1/4] Проверка и установка пакетов..."
 if ! command -v vnstat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-    echo "Установка недостающих пакетов (vnstat, python3, curl)..."
     export DEBIAN_FRONTEND=noninteractive
-    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true update -qq
-    apt-get -o DPkg::Lock::Timeout=60 -o Acquire::ForceIPv4=true install -y -qq vnstat python3 curl >/dev/null
-else
-    echo "✅ Все нужные пакеты уже установлены, пропускаю apt-get."
+    apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=60 update -qq
+    apt-get -o Acquire::ForceIPv4=true -o DPkg::Lock::Timeout=60 install -y -qq vnstat python3 curl >/dev/null
 fi
 systemctl enable --now vnstat >/dev/null 2>&1 || true
 
 mkdir -p /opt/traffic-dash
 CFG_FILE="/opt/traffic-dash/config.json"
+NEED_SETUP=1
 
-VALID_CFG=0
 if [ -f "$CFG_FILE" ]; then
-    if python3 -c 'import json; d=json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")); assert "port" in d and "user" in d and "pass" in d' 2>/dev/null; then
-        VALID_CFG=1
+    if python3 -c 'import json; d=json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")); assert "port" in d and "user" in d and "pass" in d' >/dev/null 2>&1; then
+        NEED_SETUP=0
+        echo "🔄 Обнаружена существующая установка! Обновляю код, настройки сохранятся..."
+        PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")).get("port", 8088))')
     else
-        echo "⚠️ Обнаружен поврежденный файл настроек (вероятно, из-за кириллицы). Пересоздаем..."
-        rm -f "$CFG_FILE"
+        echo "⚠️ Обнаружен поврежденный файл настроек. Запускаю первичную настройку заново..."
     fi
 fi
 
-if [ "$VALID_CFG" -eq 1 ]; then
-    echo "🔄 Обнаружена существующая установка! Обновляю код, настройки сохранятся..."
-    PORT=$(python3 -c 'import json; print(json.load(open("/opt/traffic-dash/config.json", encoding="utf-8")).get("port", 8088))')
-else
-    echo "🆕 Настройка параметров (вводите логин и пароль только на английской раскладке):"
+if [ "$NEED_SETUP" -eq 1 ]; then
+    echo "🆕 Новая установка. Ответьте на несколько вопросов:"
     DEFAULT_HOST=$(hostname)
     read -p "Имя сервера (для заголовка и ТГ) [$DEFAULT_HOST]: " SRV_NAME </dev/tty
     SRV_NAME=${SRV_NAME:-$DEFAULT_HOST}
@@ -126,6 +121,13 @@ def save_cfg(new_data):
     with open(CFG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
+def flush_vnstat():
+    try:
+        subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "kill", "-s", "USR1", "vnstat"], timeout=3, check=False)
+        time.sleep(0.25)
+    except Exception:
+        pass
+
 def get_vnstat():
     out = subprocess.check_output(["vnstat", "--json"]).decode()
     return json.loads(out)["interfaces"][0]
@@ -200,6 +202,7 @@ HTML = """<!DOCTYPE html>
     h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.02em; }
     .btn { background: var(--card); color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; transition: 0.15s; display: inline-flex; align-items: center; gap: 6px; }
     .btn:hover { background: var(--card-hover); border-color: #3f3f46; }
+    .btn:disabled { opacity: 0.6; cursor: wait; }
     .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     .btn-primary:hover { background: #2563eb; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 20px; }
@@ -240,7 +243,7 @@ HTML = """<!DOCTYPE html>
       <span class="badge"><span class="dot"></span><span id="ifaceBadge">eth0</span></span>
     </div>
     <div style="display:flex; gap:8px;">
-      <button class="btn" onclick="load()">↻ Обновить</button>
+      <button class="btn" id="refreshBtn" onclick="forceRefresh()">↻ Обновить</button>
       <button class="btn" onclick="toggleSettings()">⚙️ Настройки</button>
     </div>
   </div>
@@ -309,8 +312,7 @@ HTML = """<!DOCTYPE html>
   const note = (t, err=false) => { const m = document.getElementById('msg'); m.style.color = err ? '#ef4444' : '#10b981'; m.innerText = t; };
   function toggleSettings() { document.getElementById('settingsCard').classList.toggle('open'); }
 
-  async function load() {
-    const r = await (await fetch('/api/data')).json();
+  function render(r) {
     const sName = r.cfg.serverName || 'VDS';
     document.getElementById('pageTitle').innerText = 'Трафик • ' + sName;
     document.title = 'Трафик • ' + sName;
@@ -363,6 +365,24 @@ HTML = """<!DOCTYPE html>
     });
   }
 
+  async function load() {
+    const r = await (await fetch('/api/data')).json();
+    render(r);
+  }
+
+  async function forceRefresh() {
+    const btn = document.getElementById('refreshBtn');
+    btn.disabled = true;
+    btn.innerText = '↻ Сброс кэша...';
+    try {
+      const r = await (await fetch('/api/refresh', { method: 'POST' })).json();
+      render(r);
+    } finally {
+      btn.disabled = false;
+      btn.innerText = '↻ Обновить';
+    }
+  }
+
   function payload() {
     return {
       serverName: document.getElementById('serverName').value.trim(),
@@ -405,13 +425,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(body)
+    def build_state(self):
+        cfg = load_cfg()
+        iface, start, _, used, days = calc_usage(cfg)
+        safe_cfg = {k: v for k, v in cfg.items() if k not in ("user", "pass")}
+        return {"cfg": safe_cfg, "iface": iface, "start": start, "used": used, "days": days}
     def do_GET(self):
         if not self.check_auth(): return
         if self.path == "/api/data":
-            cfg = load_cfg()
-            iface, start, _, used, days = calc_usage(cfg)
-            safe_cfg = {k: v for k, v in cfg.items() if k not in ("user", "pass")}
-            self.send_json({"cfg": safe_cfg, "iface": iface, "start": start, "used": used, "days": days})
+            self.send_json(self.build_state())
         else:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -419,6 +441,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(HTML.encode())
     def do_POST(self):
         if not self.check_auth(): return
+        if self.path == "/api/refresh":
+            flush_vnstat()
+            return self.send_json(self.build_state())
         length = int(self.headers.get("Content-Length", 0))
         data = json.loads(self.rfile.read(length).decode())
         save_cfg(data)
@@ -439,7 +464,10 @@ if __name__ == "__main__":
 PY
 chmod +x /opt/traffic-dash/server.py
 
-echo "[4/4] Запуск системной службы..."
+echo "[4/4] Настройка прав и запуск службы..."
+echo "nobody ALL=(root) NOPASSWD: /usr/bin/systemctl kill -s USR1 vnstat" > /etc/sudoers.d/traffic-dash
+chmod 440 /etc/sudoers.d/traffic-dash
+
 cat << SVC > /etc/systemd/system/traffic-dash.service
 [Unit]
 Description=Lightweight VDS Traffic Dashboard
